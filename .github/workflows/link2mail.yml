@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V10
+# LINK2MAIL_WORKFLOW_V11
 
 on:
   workflow_dispatch:
@@ -708,8 +708,12 @@ jobs:
 
           function resolveHttpUrl(baseUrl, raw) {
             if (!raw) return null;
-            const cleaned = decodeHtmlUrl(raw);
+            let cleaned = decodeHtmlUrl(raw).trim();
             if (!cleaned || /^data:|^javascript:|^mailto:|^blob:/i.test(cleaned)) return null;
+            const wbRel = cleaned.match(/^\/web\/\d+(?:[a-z_]+)?\/(https?:\/\/.+)$/i);
+            if (wbRel && wbRel[1]) cleaned = wbRel[1];
+            const wbAbs = cleaned.match(/^https?:\/\/web\.archive\.org\/web\/\d+(?:[a-z_]+)?\/(https?:\/\/.+)$/i);
+            if (wbAbs && wbAbs[1]) cleaned = wbAbs[1];
             try {
               const candidate = new URL(cleaned, baseUrl);
               if (candidate.protocol === 'http:' || candidate.protocol === 'https:') return candidate.toString();
@@ -1343,16 +1347,21 @@ jobs:
                 .map((c) => `${c.name}=${c.value}`)
                 .join('; ');
 
+              let realUa = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+              try {
+                const uaEval = await sendCdp('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true });
+                if (uaEval && uaEval.result && uaEval.result.value) realUa = uaEval.result.value;
+              } catch {}
+
               if (cookieStr) {
                 try {
-                  let realUa = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-                  try {
-                    const uaEval = await sendCdp('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true });
-                    if (uaEval && uaEval.result && uaEval.result.value) realUa = uaEval.result.value;
-                  } catch {}
                   const curlAfterBrowser = await downloadViaCurl(validated.toString(), `${validated.origin}/`, cookieStr, realUa);
                   if (curlAfterBrowser.status >= 200 && curlAfterBrowser.status < 300) {
-                    return curlAfterBrowser;
+                    return {
+                      ...curlAfterBrowser,
+                      sessionCookies: cookieStr,
+                      sessionUa: realUa,
+                    };
                   }
                 } catch {}
               }
@@ -1384,6 +1393,8 @@ jobs:
                         oversize: false,
                         declaredSize: buf.byteLength,
                         mime: capturedTargetResponse.mimeType,
+                        sessionCookies: cookieStr,
+                        sessionUa: realUa,
                       };
                     }
                   }
@@ -1409,6 +1420,8 @@ jobs:
                         oversize: false,
                         declaredSize: domBuf.byteLength,
                         mime: 'text/html',
+                        sessionCookies: cookieStr,
+                        sessionUa: realUa,
                       };
                     }
                   }
@@ -1432,14 +1445,26 @@ jobs:
             }
           }
 
-          async function downloadFile(initialUrl, allowEmbeddedRetry = true, refererUrl = '') {
+          async function downloadFile(initialUrl, allowEmbeddedRetry = true, refererUrl = '', opts = {}) {
             const normalizedUrl = normalizeShareUrl(initialUrl);
             const parsedInitial = new URL(normalizedUrl);
             const cookieJar = createCookieJar();
+            const allowBrowserSolver = opts.allowBrowserSolver !== false;
+            const allowWayback = opts.allowWayback !== false;
+            const reqTimeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : FETCH_TIMEOUT_MS;
+            const extraCookieHeader = typeof opts.cookieHeader === 'string' ? opts.cookieHeader.trim() : '';
+            const activeUa = typeof opts.userAgent === 'string' && opts.userAgent.trim() ? opts.userAgent.trim() : CHROME_USER_AGENT;
+            const preferWayback = Boolean(opts.preferWayback);
+            const hintWaybackTs = typeof opts.waybackTimestamp === 'string' ? opts.waybackTimestamp.trim() : '';
+
+            let sessionCookies = extraCookieHeader;
+            let sessionUa = activeUa;
+            let fromWayback = false;
+            let waybackTimestamp = hintWaybackTs;
 
             const buildBrowserHeaders = (ref, acceptTarget = parsedInitial) => {
               const h = {
-                'User-Agent': CHROME_USER_AGENT,
+                'User-Agent': sessionUa,
                 Accept: buildAcceptHeaderForUrl(acceptTarget),
                 'Accept-Language': 'he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7',
                 'Sec-Fetch-Dest': 'document',
@@ -1448,26 +1473,58 @@ jobs:
                 'Upgrade-Insecure-Requests': '1',
               };
               if (ref) h.Referer = ref;
+              if (sessionCookies) h.Cookie = sessionCookies;
               return h;
             };
 
-            let res = await httpRequestWithLargeHeaders(normalizedUrl, {
-              method: 'GET',
-              maxBytes: MAX_ARTIFACT_BYTES,
-              timeoutMs: FETCH_TIMEOUT_MS,
-              maxRedirects: MAX_REDIRECTS,
-              allowDiskStream: true,
-              cookieJar,
-              headers: buildBrowserHeaders(refererUrl),
-            });
+            let res = { status: 0, headers: {}, buffer: Buffer.alloc(0), finalUrl: parsedInitial, oversize: false, declaredSize: 0 };
 
-            // Layer 1: Warm-up origin + Referer if rejected with 403/429/503
-            if ([403, 429, 503].includes(res.status)) {
+            if (preferWayback) {
+              const cdnFirst = await tryImageCdnMirrorFallback(parsedInitial);
+              if (cdnFirst) {
+                res = cdnFirst;
+              } else if (hintWaybackTs) {
+                try {
+                  const directWbUrl = `https://web.archive.org/web/${hintWaybackTs}id_/${normalizedUrl}`;
+                  const wbDirect = await httpRequestWithLargeHeaders(directWbUrl, {
+                    method: 'GET',
+                    maxBytes: MAX_ARTIFACT_BYTES,
+                    timeoutMs: Math.min(reqTimeoutMs, 12000),
+                    maxRedirects: 5,
+                    allowDiskStream: true,
+                    headers: { 'User-Agent': sessionUa, Accept: buildAcceptHeaderForUrl(parsedInitial) },
+                  });
+                  if (wbDirect.status >= 200 && wbDirect.status < 300 && !isCloudflareChallengeResponse(wbDirect.status, wbDirect.headers, wbDirect.buffer)) {
+                    res = { ...wbDirect, finalUrl: parsedInitial };
+                    fromWayback = true;
+                  }
+                } catch {}
+              }
+            }
+
+            if (res.status < 200 || res.status >= 300) {
+              try {
+                res = await httpRequestWithLargeHeaders(normalizedUrl, {
+                  method: 'GET',
+                  maxBytes: MAX_ARTIFACT_BYTES,
+                  timeoutMs: reqTimeoutMs,
+                  maxRedirects: MAX_REDIRECTS,
+                  allowDiskStream: true,
+                  cookieJar,
+                  headers: buildBrowserHeaders(refererUrl),
+                });
+              } catch {
+                res = { status: 0, headers: {}, buffer: Buffer.alloc(0), finalUrl: parsedInitial, oversize: false, declaredSize: 0 };
+              }
+            }
+
+            // Layer 1: Warm-up origin + Referer if rejected with 403/429/503 (only when full solver is active)
+            if (allowBrowserSolver && [403, 429, 503].includes(res.status)) {
               try {
                 await httpRequestWithLargeHeaders(`${parsedInitial.origin}/`, {
                   method: 'GET',
                   maxBytes: 262144,
-                  timeoutMs: 12000,
+                  timeoutMs: 10000,
                   maxRedirects: 4,
                   cookieJar,
                   headers: buildBrowserHeaders('', `${parsedInitial.origin}/`),
@@ -1475,7 +1532,7 @@ jobs:
                 res = await httpRequestWithLargeHeaders(normalizedUrl, {
                   method: 'GET',
                   maxBytes: MAX_ARTIFACT_BYTES,
-                  timeoutMs: FETCH_TIMEOUT_MS,
+                  timeoutMs: reqTimeoutMs,
                   maxRedirects: MAX_REDIRECTS,
                   allowDiskStream: true,
                   cookieJar,
@@ -1485,13 +1542,14 @@ jobs:
             }
 
             // Layer 2: curl --http2 TLS/HTTP2 fallback
-            if ([403, 429, 503].includes(res.status)) {
+            if ([0, 403, 429, 503].includes(res.status) && !fromWayback) {
               try {
                 const jarCookieStr = formatCookiesForUrl(cookieJar, parsedInitial);
-                const curlRes = await downloadViaCurl(normalizedUrl, refererUrl || `${parsedInitial.origin}/`, jarCookieStr);
+                const mergedCookie = [sessionCookies, jarCookieStr].filter(Boolean).join('; ');
+                const curlRes = await downloadViaCurl(normalizedUrl, refererUrl || `${parsedInitial.origin}/`, mergedCookie, sessionUa);
                 if (curlRes.status >= 200 && curlRes.status < 300) {
                   res = curlRes;
-                } else {
+                } else if (res.status === 0) {
                   res = curlRes;
                 }
               } catch (curlErr) {
@@ -1502,38 +1560,40 @@ jobs:
             }
 
             // Layer 2.5: Image CDN mirror (i0.wp.com) for Cloudflare-blocked WordPress / public image URLs
-            if ([403, 429, 503].includes(res.status)) {
+            if (res.status < 200 || res.status >= 300) {
               const cdnRes = await tryImageCdnMirrorFallback(parsedInitial);
               if (cdnRes) {
                 res = cdnRes;
               }
             }
 
-            // Layer 3: Real Chrome CDP challenge solver if still blocked
+            // Layer 3: Real Chrome CDP challenge solver if still blocked (never run per-asset to prevent 5m+ timeouts)
             let cloudflareBlockedAfterBrowser = isCloudflareChallengeResponse(res.status, res.headers, res.buffer);
-            if ([403, 429, 503].includes(res.status)) {
+            if (allowBrowserSolver && [0, 403, 429, 503].includes(res.status)) {
               const browserRes = await downloadWithBrowserChallengeSolver(normalizedUrl);
               if (browserRes && browserRes.challengeStillActive) {
                 cloudflareBlockedAfterBrowser = true;
               } else if (browserRes && browserRes.status >= 200 && browserRes.status < 300) {
                 res = browserRes;
+                if (browserRes.sessionCookies) sessionCookies = browserRes.sessionCookies;
+                if (browserRes.sessionUa) sessionUa = browserRes.sessionUa;
                 cloudflareBlockedAfterBrowser = false;
               }
             }
 
             // Layer 4: Wayback Machine fallback if still blocked
-            if (res.status < 200 || res.status >= 300 || isCloudflareChallengeResponse(res.status, res.headers, res.buffer)) {
+            if (allowWayback && (res.status < 200 || res.status >= 300 || isCloudflareChallengeResponse(res.status, res.headers, res.buffer))) {
               try {
                 const wb = await findWaybackSnapshotCloud(normalizedUrl);
                 if (wb && wb.rawUrl) {
                   const wbRes = await httpRequestWithLargeHeaders(wb.rawUrl, {
                     method: 'GET',
                     maxBytes: MAX_ARTIFACT_BYTES,
-                    timeoutMs: 35000,
+                    timeoutMs: Math.min(reqTimeoutMs, 18000),
                     maxRedirects: 5,
                     allowDiskStream: true,
                     headers: {
-                      'User-Agent': CHROME_USER_AGENT,
+                      'User-Agent': sessionUa,
                       Accept: buildAcceptHeaderForUrl(parsedInitial),
                     },
                   });
@@ -1542,6 +1602,8 @@ jobs:
                       ...wbRes,
                       finalUrl: parsedInitial,
                     };
+                    fromWayback = true;
+                    if (wb.timestamp) waybackTimestamp = wb.timestamp;
                     cloudflareBlockedAfterBrowser = false;
                   }
                 }
@@ -1655,6 +1717,10 @@ jobs:
               mime,
               sizeBytes: actualSize,
               resolvedUrl: res.finalUrl.toString(),
+              sessionCookies,
+              sessionUa,
+              fromWayback,
+              waybackTimestamp,
             };
           }
 
@@ -1792,22 +1858,45 @@ jobs:
               .replace(/<base\b[^>]*>/gi, '')
               .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
               .replace(/<script\b[^>]*\/?>/gi, '');
+            const pickLocalAsset = (val) => {
+              if (!val) return null;
+              const m = val.match(/((?:\.\.\/)?assets\/[^\s,"']+)/i);
+              return m ? m[1] : null;
+            };
             out = out.replace(/<img\b[^>]*>/gi, (imgTag) => {
-              const lazySrc =
-                getHtmlAttr(imgTag, 'data-src') ||
-                getHtmlAttr(imgTag, 'data-lazy-src') ||
-                getHtmlAttr(imgTag, 'data-original');
-              if (!lazySrc || !/^assets\//i.test(lazySrc) && !/^\.\.\/assets\//i.test(lazySrc)) {
-                return imgTag;
-              }
               const curSrc = getHtmlAttr(imgTag, 'src');
-              if (!curSrc || /^data:image\//i.test(curSrc)) {
-                if (/\bsrc\s*=\s*(["'])[^"']*\1/i.test(imgTag)) {
-                  return imgTag.replace(/\bsrc\s*=\s*(["'])[^"']*\1/i, `src="${lazySrc}"`);
-                }
-                return imgTag.replace(/<img\b/i, `<img src="${lazySrc}"`);
+              const localSrc =
+                pickLocalAsset(curSrc) ||
+                pickLocalAsset(getHtmlAttr(imgTag, 'data-src')) ||
+                pickLocalAsset(getHtmlAttr(imgTag, 'data-lazy-src')) ||
+                pickLocalAsset(getHtmlAttr(imgTag, 'data-original')) ||
+                pickLocalAsset(getHtmlAttr(imgTag, 'srcset')) ||
+                pickLocalAsset(getHtmlAttr(imgTag, 'data-srcset'));
+              if (!localSrc) {
+                return imgTag.replace(/\s+loading\s*=\s*(["'])[^"']*\1/gi, '');
               }
-              return imgTag;
+              let nextTag = imgTag
+                .replace(/\s+(?:srcset|data-srcset|data-src|data-lazy-src|data-original|loading)\s*=\s*(["'])[^"']*\1/gi, '')
+                .replace(/\s+(?:srcset|data-srcset|data-src|data-lazy-src|data-original|loading)\s*=\s*[^\s>]+/gi, '');
+              if (/\bsrc\s*=\s*(["'])[^"']*\1/i.test(nextTag)) {
+                nextTag = nextTag.replace(/\bsrc\s*=\s*(["'])[^"']*\1/i, `src="${localSrc}"`);
+              } else {
+                nextTag = nextTag.replace(/<img\b/i, `<img src="${localSrc}"`);
+              }
+              return nextTag;
+            });
+            out = out.replace(/<source\b[^>]*>/gi, (srcTag) => {
+              const localSs =
+                pickLocalAsset(getHtmlAttr(srcTag, 'srcset')) ||
+                pickLocalAsset(getHtmlAttr(srcTag, 'data-srcset')) ||
+                pickLocalAsset(getHtmlAttr(srcTag, 'src'));
+              if (localSs) {
+                return `<source srcset="${localSs}">`;
+              }
+              if (/\b(?:srcset|data-srcset)\s*=/i.test(srcTag)) {
+                return '';
+              }
+              return srcTag;
             });
             return out;
           }
@@ -1863,10 +1952,20 @@ jobs:
           async function buildOfflineWebsiteZipCloud(startUrlStr) {
             const AdmZip = require('adm-zip');
             const rootParsed = new URL(unwrapWaybackUrlCloud(startUrlStr));
-            const rootRes = await downloadFile(startUrlStr, false);
+            const rootRes = await downloadFile(startUrlStr, false, '', { allowBrowserSolver: true, allowWayback: true });
             if (!rootRes.buffer || rootRes.buffer.byteLength === 0) {
               throw new Error('לא הצלחנו להוריד את תוכן האתר בענן.');
             }
+            const assetOpts = {
+              allowBrowserSolver: false,
+              allowWayback: true,
+              timeoutMs: 9000,
+              cookieHeader: rootRes.sessionCookies || '',
+              userAgent: rootRes.sessionUa || CHROME_USER_AGENT,
+              preferWayback: Boolean(rootRes.fromWayback),
+              waybackTimestamp: rootRes.waybackTimestamp || '',
+            };
+            const crawlDeadline = Date.now() + 55000;
             const zip = new AdmZip();
             const assetMap = new Map();
             const usedPaths = new Set(['index.html']);
@@ -1874,6 +1973,7 @@ jobs:
             let assetCount = 0;
             let pagesCount = 1;
             const MAX_PACKED = 48 * 1024 * 1024;
+            const MAX_ASSETS = 95;
 
             const makeSafeAssetPath = (urlStr, mime, extHint) => {
               let cleanName = 'asset';
@@ -1896,16 +1996,17 @@ jobs:
               return rel;
             };
 
-            const fetchAsset = async (rawUrl, fallbackPrefix = '') => {
+            const fetchAsset = async (rawUrl) => {
+              if (Date.now() >= crawlDeadline) return null;
               const abs = resolveHttpUrl(rootParsed.toString(), rawUrl);
               if (!abs) return null;
               const canonical = unwrapWaybackUrlCloud(abs);
               if (isGmailUnsafeAsset(canonical)) return null;
               if (assetMap.has(canonical)) return assetMap.get(canonical);
-              if (assetCount >= 60 || totalPacked >= MAX_PACKED) return null;
+              if (assetCount >= MAX_ASSETS || totalPacked >= MAX_PACKED) return null;
               try {
                 await validatePublicUrl(canonical);
-                const f = await downloadFile(canonical, false, rootParsed.toString());
+                const f = await downloadFile(canonical, false, rootParsed.toString(), assetOpts);
                 if (!f.buffer || f.buffer.byteLength === 0 || f.buffer.byteLength > 8 * 1024 * 1024 || f.mime === 'text/html') {
                   return null;
                 }
@@ -1917,11 +2018,12 @@ jobs:
                 if (f.mime === 'text/css' || relPath.endsWith('.css')) {
                   let cssText = buf.toString('utf8');
                   const urlRefs = Array.from(cssText.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)).map((m) => m[1]).filter(Boolean);
-                  for (const ref of urlRefs.slice(0, 20)) {
+                  for (const ref of urlRefs.slice(0, 15)) {
+                    if (Date.now() >= crawlDeadline) break;
                     if (/^(?:data:|about:|#)/i.test(ref.trim())) continue;
                     const resolvedFontOrImg = resolveHttpUrl(canonical, ref);
                     if (resolvedFontOrImg) {
-                      const subRel = await fetchAsset(resolvedFontOrImg, '../');
+                      const subRel = await fetchAsset(resolvedFontOrImg);
                       if (subRel) {
                         const relFromCss = path.posix.basename(subRel);
                         cssText = cssText.split(ref).join(relFromCss);
@@ -1943,48 +2045,76 @@ jobs:
             const processHtmlPage = async (pageUrlStr, rawHtml, depthPrefix = '') => {
               let html = stripScriptsAndPromoteOfflineImages(rawHtml);
               const pageBase = unwrapWaybackUrlCloud(pageUrlStr);
-              const assetCandidates = [];
+              const styleCandidates = [];
+              const mediaCandidates = [];
               const seenOrig = new Set();
+
+              const addCandidate = (bucket, origVal, absUrl) => {
+                if (!origVal || origVal.length < 4 || !absUrl || seenOrig.has(origVal)) return;
+                if (isGmailUnsafeAsset(absUrl)) return;
+                seenOrig.add(origVal);
+                bucket.push({ orig: origVal, abs: absUrl });
+              };
 
               for (const m of html.matchAll(/<(?:link|img|source)\b[^>]*>/gi)) {
                 const tag = m[0];
-                const relAttr = (getHtmlAttr(tag, 'rel') || '').toLowerCase();
-                if (/^<link\b/i.test(tag) && (!relAttr || !/stylesheet|icon|shortcut|preload|apple-touch-icon/i.test(relAttr))) {
+                const isLinkTag = /^<link\b/i.test(tag);
+                if (isLinkTag) {
+                  const relAttr = (getHtmlAttr(tag, 'rel') || '').toLowerCase();
+                  if (!relAttr || !/stylesheet|icon|shortcut|preload|apple-touch-icon/i.test(relAttr)) continue;
+                  const hrefVal = getHtmlAttr(tag, 'href');
+                  const absHref = resolveHttpUrl(pageBase, hrefVal);
+                  addCandidate(styleCandidates, hrefVal, absHref);
                   continue;
                 }
-                for (const attr of ['href', 'src', 'data-src', 'data-lazy-src', 'data-original']) {
+                for (const attr of ['data-src', 'data-lazy-src', 'data-original', 'src']) {
                   const val = getHtmlAttr(tag, attr);
-                  if (val && !seenOrig.has(val)) {
-                    const abs = resolveHttpUrl(pageBase, val);
-                    if (abs && !isGmailUnsafeAsset(abs)) {
-                      seenOrig.add(val);
-                      assetCandidates.push({ orig: val, abs });
-                    }
-                  }
+                  const abs = resolveHttpUrl(pageBase, val);
+                  addCandidate(mediaCandidates, val, abs);
                 }
-                for (const attr of ['srcset', 'data-srcset']) {
+                for (const attr of ['data-srcset', 'srcset']) {
                   const ss = getHtmlAttr(tag, attr);
                   const best = pickBestSrcset(pageBase, ss);
-                  if (best && ss && !seenOrig.has(ss) && !isGmailUnsafeAsset(best)) {
-                    seenOrig.add(ss);
-                    assetCandidates.push({ orig: ss, abs: best, isSrcset: true });
+                  if (best && ss) {
+                    for (const part of ss.split(',')) {
+                      const rawPartUrl = part.trim().split(/\s+/)[0];
+                      const absPart = resolveHttpUrl(pageBase, rawPartUrl);
+                      if (absPart) addCandidate(mediaCandidates, rawPartUrl, best);
+                    }
                   }
                 }
               }
 
-              const list = assetCandidates.slice(0, 56);
+              for (const bgMatch of html.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)) {
+                const rawBg = (bgMatch[1] || '').trim();
+                const absBg = resolveHttpUrl(pageBase, rawBg);
+                if (absBg && /\.(?:jpe?g|png|webp|gif|svg|avif)/i.test(absBg)) {
+                  addCandidate(mediaCandidates, rawBg, absBg);
+                }
+              }
+
+              const orderedList = [
+                ...mediaCandidates.slice(0, 70),
+                ...styleCandidates.slice(0, 25),
+              ];
               const replacements = new Map();
               let cursor = 0;
-              const workers = Array.from({ length: 4 }, async () => {
-                while (cursor < list.length) {
-                  const item = list[cursor++];
+              const workerCount = assetOpts.preferWayback ? 4 : 6;
+              const workers = Array.from({ length: workerCount }, async () => {
+                while (cursor < orderedList.length && Date.now() < crawlDeadline) {
+                  const item = orderedList[cursor++];
                   const rel = await fetchAsset(item.abs);
-                  if (rel) replacements.set(item.orig, `${depthPrefix}${rel}`);
+                  if (rel) {
+                    const targetPath = `${depthPrefix}${rel}`;
+                    replacements.set(item.orig, targetPath);
+                    replacements.set(item.abs, targetPath);
+                  }
                 }
               });
               await Promise.all(workers);
 
-              for (const [orig, localRel] of replacements.entries()) {
+              const sortedRep = Array.from(replacements.entries()).sort((a, b) => b[0].length - a[0].length);
+              for (const [orig, localRel] of sortedRep) {
                 html = html.split(orig).join(localRel);
               }
               html = stripScriptsAndPromoteOfflineImages(html);
@@ -1994,6 +2124,7 @@ jobs:
             const rootHtmlRaw = rootRes.buffer.toString('utf8');
             const subpageLinks = [];
             const seenSubpages = new Set([rootParsed.pathname.replace(/\/+$/, '') || '/']);
+            const maxSubpages = (rootRes.fromWayback || rootRes.sessionCookies) ? 1 : 3;
             for (const m of rootHtmlRaw.matchAll(/<a\b[^>]*>/gi)) {
               const href = getHtmlAttr(m[0], 'href');
               const abs = resolveHttpUrl(rootParsed.toString(), href);
@@ -2006,15 +2137,15 @@ jobs:
                 if (seenSubpages.has(normP)) continue;
                 seenSubpages.add(normP);
                 subpageLinks.push({ orig: href, url: u.toString() });
-                if (subpageLinks.length >= 4) break;
+                if (subpageLinks.length >= maxSubpages) break;
               } catch {}
             }
 
             let rootHtmlProcessed = await processHtmlPage(rootParsed.toString(), rootHtmlRaw, '');
-            for (let i = 0; i < subpageLinks.length; i++) {
+            for (let i = 0; i < subpageLinks.length && Date.now() < crawlDeadline - 8000; i++) {
               const sub = subpageLinks[i];
               try {
-                const subRes = await downloadFile(sub.url, false, rootParsed.toString());
+                const subRes = await downloadFile(sub.url, false, rootParsed.toString(), assetOpts);
                 if (subRes.mime === 'text/html' && subRes.buffer.byteLength > 200) {
                   const subFile = `pages/page_${i + 1}.html`;
                   const subProcessed = await processHtmlPage(sub.url, subRes.buffer.toString('utf8'), '../');
@@ -2042,7 +2173,7 @@ jobs:
           async function extractAndPackPageImagesCloud(startUrlStr) {
             const AdmZip = require('adm-zip');
             const rootParsed = new URL(unwrapWaybackUrlCloud(startUrlStr));
-            const rootRes = await downloadFile(startUrlStr, false);
+            const rootRes = await downloadFile(startUrlStr, false, '', { allowBrowserSolver: true, allowWayback: true });
             if (rootRes.mime && rootRes.mime.startsWith('image/') && rootRes.mime !== 'image/svg+xml') {
               return {
                 singleFile: true,
@@ -2053,6 +2184,15 @@ jobs:
                 resolvedUrl: rootParsed.toString(),
               };
             }
+            const imgAssetOpts = {
+              allowBrowserSolver: false,
+              allowWayback: true,
+              timeoutMs: 9000,
+              cookieHeader: rootRes.sessionCookies || '',
+              userAgent: rootRes.sessionUa || CHROME_USER_AGENT,
+              preferWayback: Boolean(rootRes.fromWayback),
+              waybackTimestamp: rootRes.waybackTimestamp || '',
+            };
             const html = rootRes.buffer.toString('utf8');
             const candidates = extractAllImagesFromHtmlCloud(rootParsed, html);
             if (candidates.length === 0) {
@@ -2060,13 +2200,14 @@ jobs:
             }
             const collected = [];
             const usedNames = new Set();
+            const deadline = Date.now() + 45000;
             let cursor = 0;
             const worker = async () => {
-              while (cursor < candidates.length && collected.length < 24) {
+              while (cursor < candidates.length && collected.length < 24 && Date.now() < deadline) {
                 const imgUrl = candidates[cursor++];
                 try {
                   await validatePublicUrl(imgUrl);
-                  const f = await downloadFile(imgUrl, false, rootParsed.toString());
+                  const f = await downloadFile(imgUrl, false, rootParsed.toString(), imgAssetOpts);
                   if (f.mime && f.mime.startsWith('image/') && f.mime !== 'image/svg+xml' && f.buffer.byteLength >= 1200) {
                     let name = sanitizeFilename(f.filename);
                     let n = 2;
