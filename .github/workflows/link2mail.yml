@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V9
+# LINK2MAIL_WORKFLOW_V10
 
 on:
   workflow_dispatch:
@@ -1731,6 +1731,135 @@ jobs:
             return out.slice(0, 32);
           }
 
+          const GMAIL_BLOCKED_ZIP_EXTS = new Set([
+            '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.vbs', '.vbe', '.vb',
+            '.bat', '.cmd', '.sh', '.csh', '.ps1', '.psm1', '.exe', '.dll', '.com',
+            '.scr', '.pif', '.hta', '.jar', '.jse', '.lnk', '.msi', '.msp', '.mst',
+            '.msc', '.cpl', '.cab', '.iso', '.img', '.dmg', '.apk', '.reg', '.wsf',
+            '.wsh', '.wsc', '.jnlp', '.chm', '.application', '.appx', '.appxbundle'
+          ]);
+          const SAFE_OFFLINE_ASSET_EXTS = new Set([
+            '.css', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.ico', '.avif',
+            '.bmp', '.woff', '.woff2', '.ttf', '.otf', '.eot', '.pdf'
+          ]);
+          const EXT_TO_INLINE_MIME = {
+            '.css': 'text/css',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon',
+            '.avif': 'image/avif',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.ttf': 'font/ttf',
+            '.otf': 'font/otf',
+            '.eot': 'application/vnd.ms-fontobject',
+          };
+
+          function isGmailUnsafeAsset(urlStr, mime = '', relPath = '') {
+            const lowerMime = String(mime || '').toLowerCase();
+            if (/javascript|ecmascript|x-javascript|vbscript|x-msdownload|x-msdos|x-sh\b|x-csh|x-bat|java-archive|executable/.test(lowerMime)) {
+              return true;
+            }
+            const candidates = [relPath, urlStr];
+            for (const c of candidates) {
+              if (!c) continue;
+              let cleanPath = String(c);
+              try {
+                cleanPath = new URL(cleanPath).pathname;
+              } catch {}
+              const ext = path.posix.extname(cleanPath.split('?')[0].split('#')[0]).toLowerCase();
+              if (ext && GMAIL_BLOCKED_ZIP_EXTS.has(ext)) {
+                return true;
+              }
+            }
+            if (lowerMime === 'application/octet-stream') {
+              let cleanUrlPath = String(urlStr || '');
+              try {
+                cleanUrlPath = new URL(cleanUrlPath).pathname;
+              } catch {}
+              const ext = path.posix.extname(cleanUrlPath).toLowerCase();
+              if (!SAFE_OFFLINE_ASSET_EXTS.has(ext)) return true;
+            }
+            return false;
+          }
+
+          function stripScriptsAndPromoteOfflineImages(html) {
+            let out = String(html || '')
+              .replace(/<base\b[^>]*>/gi, '')
+              .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+              .replace(/<script\b[^>]*\/?>/gi, '');
+            out = out.replace(/<img\b[^>]*>/gi, (imgTag) => {
+              const lazySrc =
+                getHtmlAttr(imgTag, 'data-src') ||
+                getHtmlAttr(imgTag, 'data-lazy-src') ||
+                getHtmlAttr(imgTag, 'data-original');
+              if (!lazySrc || !/^assets\//i.test(lazySrc) && !/^\.\.\/assets\//i.test(lazySrc)) {
+                return imgTag;
+              }
+              const curSrc = getHtmlAttr(imgTag, 'src');
+              if (!curSrc || /^data:image\//i.test(curSrc)) {
+                if (/\bsrc\s*=\s*(["'])[^"']*\1/i.test(imgTag)) {
+                  return imgTag.replace(/\bsrc\s*=\s*(["'])[^"']*\1/i, `src="${lazySrc}"`);
+                }
+                return imgTag.replace(/<img\b/i, `<img src="${lazySrc}"`);
+              }
+              return imgTag;
+            });
+            return out;
+          }
+
+          function buildStandaloneHtmlFromZip(zip, safeHost) {
+            const indexEntry = zip.getEntry('index.html');
+            if (!indexEntry) return null;
+            let html = indexEntry.getData().toString('utf8');
+            const assetEntries = new Map();
+            for (const entry of zip.getEntries()) {
+              if (!entry.isDirectory && entry.entryName.startsWith('assets/')) {
+                assetEntries.set(entry.entryName, entry.getData());
+              }
+            }
+            const getMime = (entryName) => EXT_TO_INLINE_MIME[path.posix.extname(entryName).toLowerCase()] || 'application/octet-stream';
+            html = html.replace(/<link\b[^>]*rel=["'][^"']*stylesheet[^"']*["'][^>]*>/gi, (tag) => {
+              const href = getHtmlAttr(tag, 'href');
+              if (href && assetEntries.has(href)) {
+                let css = assetEntries.get(href).toString('utf8');
+                css = css.replace(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi, (full, ref) => {
+                  const key = ref.startsWith('assets/') ? ref : `assets/${path.posix.basename(ref)}`;
+                  const buf = assetEntries.get(key);
+                  if (buf && buf.byteLength <= 512 * 1024) {
+                    return `url("data:${getMime(key)};base64,${buf.toString('base64')}")`;
+                  }
+                  return full;
+                });
+                return `<style>\n${css.replace(/<\/style>/gi, '')}\n</style>`;
+              }
+              return tag;
+            });
+            let totalInlined = Buffer.byteLength(html, 'utf8');
+            for (const [assetPath, buf] of assetEntries.entries()) {
+              const mime = getMime(assetPath);
+              if (mime === 'text/css' || buf.byteLength > 2 * 1024 * 1024) continue;
+              if (totalInlined + Math.ceil(buf.byteLength * 1.37) > 23 * 1024 * 1024) continue;
+              if (!html.includes(assetPath)) continue;
+              const dataUri = `data:${mime};base64,${buf.toString('base64')}`;
+              html = html.split(assetPath).join(dataUri);
+              totalInlined = Buffer.byteLength(html, 'utf8');
+            }
+            return {
+              buffer: Buffer.from(html, 'utf8'),
+              filename: `offline_website_${safeHost}.html`,
+            };
+          }
+
+          function isGmailSecurityBlockError(err) {
+            const msg = String(err && err.message ? err.message : err || '');
+            return /\b552\b|5\.7\.0|BlockedMessage|security issue/i.test(msg);
+          }
+
           async function buildOfflineWebsiteZipCloud(startUrlStr) {
             const AdmZip = require('adm-zip');
             const rootParsed = new URL(unwrapWaybackUrlCloud(startUrlStr));
@@ -1771,6 +1900,7 @@ jobs:
               const abs = resolveHttpUrl(rootParsed.toString(), rawUrl);
               if (!abs) return null;
               const canonical = unwrapWaybackUrlCloud(abs);
+              if (isGmailUnsafeAsset(canonical)) return null;
               if (assetMap.has(canonical)) return assetMap.get(canonical);
               if (assetCount >= 60 || totalPacked >= MAX_PACKED) return null;
               try {
@@ -1779,8 +1909,10 @@ jobs:
                 if (!f.buffer || f.buffer.byteLength === 0 || f.buffer.byteLength > 8 * 1024 * 1024 || f.mime === 'text/html') {
                   return null;
                 }
-                if (totalPacked + f.buffer.byteLength > MAX_PACKED) return null;
+                if (isGmailUnsafeAsset(canonical, f.mime)) return null;
                 const relPath = makeSafeAssetPath(canonical, f.mime, '');
+                if (isGmailUnsafeAsset(canonical, f.mime, relPath)) return null;
+                if (totalPacked + f.buffer.byteLength > MAX_PACKED) return null;
                 let buf = f.buffer;
                 if (f.mime === 'text/css' || relPath.endsWith('.css')) {
                   let cssText = buf.toString('utf8');
@@ -1809,31 +1941,38 @@ jobs:
             };
 
             const processHtmlPage = async (pageUrlStr, rawHtml, depthPrefix = '') => {
-              let html = rawHtml;
+              let html = stripScriptsAndPromoteOfflineImages(rawHtml);
               const pageBase = unwrapWaybackUrlCloud(pageUrlStr);
-              const assetCandidates = new Set();
+              const assetCandidates = [];
+              const seenOrig = new Set();
 
-              for (const m of html.matchAll(/<(?:link|script|img|source)\b[^>]*>/gi)) {
+              for (const m of html.matchAll(/<(?:link|img|source)\b[^>]*>/gi)) {
                 const tag = m[0];
                 const relAttr = (getHtmlAttr(tag, 'rel') || '').toLowerCase();
-                if (/^<link\b/i.test(tag) && relAttr && !/stylesheet|icon|shortcut|preload|apple-touch-icon/i.test(relAttr)) {
+                if (/^<link\b/i.test(tag) && (!relAttr || !/stylesheet|icon|shortcut|preload|apple-touch-icon/i.test(relAttr))) {
                   continue;
                 }
                 for (const attr of ['href', 'src', 'data-src', 'data-lazy-src', 'data-original']) {
                   const val = getHtmlAttr(tag, attr);
-                  if (val) {
+                  if (val && !seenOrig.has(val)) {
                     const abs = resolveHttpUrl(pageBase, val);
-                    if (abs) assetCandidates.add({ orig: val, abs });
+                    if (abs && !isGmailUnsafeAsset(abs)) {
+                      seenOrig.add(val);
+                      assetCandidates.push({ orig: val, abs });
+                    }
                   }
                 }
                 for (const attr of ['srcset', 'data-srcset']) {
                   const ss = getHtmlAttr(tag, attr);
                   const best = pickBestSrcset(pageBase, ss);
-                  if (best) assetCandidates.add({ orig: ss, abs: best, isSrcset: true });
+                  if (best && ss && !seenOrig.has(ss) && !isGmailUnsafeAsset(best)) {
+                    seenOrig.add(ss);
+                    assetCandidates.push({ orig: ss, abs: best, isSrcset: true });
+                  }
                 }
               }
 
-              const list = Array.from(assetCandidates).slice(0, 48);
+              const list = assetCandidates.slice(0, 56);
               const replacements = new Map();
               let cursor = 0;
               const workers = Array.from({ length: 4 }, async () => {
@@ -1845,10 +1984,10 @@ jobs:
               });
               await Promise.all(workers);
 
-              html = html.replace(/<base\b[^>]*>/gi, '');
               for (const [orig, localRel] of replacements.entries()) {
                 html = html.split(orig).join(localRel);
               }
+              html = stripScriptsAndPromoteOfflineImages(html);
               return html;
             };
 
@@ -1862,7 +2001,7 @@ jobs:
               try {
                 const u = new URL(unwrapWaybackUrlCloud(abs));
                 if (u.hostname.toLowerCase() !== rootParsed.hostname.toLowerCase()) continue;
-                if (/\.(?:jpe?g|png|gif|webp|pdf|zip|mp3|mp4|css|js)$/i.test(u.pathname)) continue;
+                if (/\.(?:jpe?g|png|gif|webp|pdf|zip|mp3|mp4|css|js|mjs)$/i.test(u.pathname)) continue;
                 const normP = u.pathname.replace(/\/+$/, '') || '/';
                 if (seenSubpages.has(normP)) continue;
                 seenSubpages.add(normP);
@@ -1890,7 +2029,9 @@ jobs:
             const zipBuf = zip.toBuffer();
             const safeHost = rootParsed.hostname.replace(/[^a-zA-Z0-9._-]/g, '_');
             return {
+              zip,
               zipBuffer: zipBuf,
+              safeHost,
               filename: `offline_website_${safeHost}.zip`,
               pagesCount,
               assetCount,
@@ -2292,18 +2433,18 @@ jobs:
               const packed = await buildOfflineWebsiteZipCloud(siteUrlRaw);
               const finalName = customFilename ? sanitizeFilename(customFilename) : packed.filename;
               const zipTooLarge = packed.zipBuffer.byteLength > MAX_EMAIL_BYTES;
-              if (zipTooLarge) {
+              const sizeMb = (packed.zipBuffer.byteLength / (1024 * 1024)).toFixed(2);
+              const subject = customSubject || `ארכיון אתר אופליין (ZIP): ${new URL(packed.resolvedUrl).hostname}`;
+
+              const writeZipArtifact = () => {
                 const outPath = path.resolve(outDir, capArtifactFilename(finalName));
                 if (!outPath.startsWith(outDir + path.sep)) throw new Error('Unsafe artifact path');
                 fs.writeFileSync(outPath, packed.zipBuffer);
                 hasArtifact = true;
-              }
-              if (process.env.GITHUB_OUTPUT) {
-                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
-              }
-              const sizeMb = (packed.zipBuffer.byteLength / (1024 * 1024)).toFixed(2);
-              const subject = customSubject || `ארכיון אתר אופליין (ZIP): ${new URL(packed.resolvedUrl).hostname}`;
+              };
+
               if (zipTooLarge) {
+                writeZipArtifact();
                 await transporter.sendMail({
                   from: gmailUser,
                   to,
@@ -2316,15 +2457,54 @@ jobs:
                   ].filter(Boolean).join('\n'),
                 });
               } else {
-                await transporter.sendMail({
-                  from: gmailUser,
-                  to,
-                  subject,
-                  text: `מצורף ארכיון האתר השלם "${finalName}" (${sizeMb} MB · ${packed.pagesCount} דפים · ${packed.assetCount} משאבים) שהורד בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${packed.resolvedUrl}\n\nחלץ את קובץ ה-ZIP במחשב ופתח את index.html לצפייה אופליין.`,
-                  attachments: [{ filename: finalName, content: packed.zipBuffer, contentType: 'application/zip' }],
-                });
+                try {
+                  await transporter.sendMail({
+                    from: gmailUser,
+                    to,
+                    subject,
+                    text: `מצורף ארכיון האתר השלם "${finalName}" (${sizeMb} MB · ${packed.pagesCount} דפים · ${packed.assetCount} משאבים) שהורד בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${packed.resolvedUrl}\n\nחלץ את קובץ ה-ZIP במחשב ופתח את index.html לצפייה אופליין.`,
+                    attachments: [{ filename: finalName, content: packed.zipBuffer, contentType: 'application/zip' }],
+                  });
+                } catch (sendErr) {
+                  if (!isGmailSecurityBlockError(sendErr)) throw sendErr;
+                  let sentHtmlFallback = false;
+                  const standalone = buildStandaloneHtmlFromZip(packed.zip, packed.safeHost);
+                  if (standalone && standalone.buffer.byteLength <= MAX_EMAIL_BYTES) {
+                    try {
+                      const htmlMb = (standalone.buffer.byteLength / (1024 * 1024)).toFixed(2);
+                      await transporter.sendMail({
+                        from: gmailUser,
+                        to,
+                        subject,
+                        text: `שרתי Gmail חסמו צרופת ZIP עבור אתר זה, ולכן צורף דף אופליין עצמאי ("${standalone.filename}", ${htmlMb} MB) שכולל את העיצוב והתמונות. לחץ לפתיחה ישירה בדפדפן:\n${packed.resolvedUrl}`,
+                        attachments: [{ filename: standalone.filename, content: standalone.buffer, contentType: 'text/html; charset=utf-8' }],
+                      });
+                      sentHtmlFallback = true;
+                    } catch (htmlErr) {
+                      if (!isGmailSecurityBlockError(htmlErr)) throw htmlErr;
+                    }
+                  }
+                  if (!sentHtmlFallback) {
+                    writeZipArtifact();
+                    await transporter.sendMail({
+                      from: gmailUser,
+                      to,
+                      subject,
+                      text: [
+                        `ארכיון האתר השלם ("${finalName}", ${sizeMb} MB) נארז בשרתי GitHub מחוץ לסינון, אך Gmail חסם שליחת צרופת ZIP מסיבות סינון אבטחה אוטומטיות.`,
+                        '',
+                        `ניתן להוריד את קובץ ה-ZIP ישירות מ-GitHub Actions Artifacts בקישור:`,
+                        runUrl,
+                      ].filter(Boolean).join('\n'),
+                    });
+                  }
+                }
               }
-              console.log(`Cloud website ZIP sent ${finalName} (${sizeMb} MB) to ${to}`);
+
+              if (process.env.GITHUB_OUTPUT) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
+              }
+              console.log(`Cloud website ZIP processed ${finalName} (${sizeMb} MB) for ${to}`);
               return;
             }
 
@@ -2335,18 +2515,18 @@ jobs:
               const imgPack = await extractAndPackPageImagesCloud(siteUrlRaw);
               const finalName = customFilename ? sanitizeFilename(customFilename) : imgPack.filename;
               const tooLarge = imgPack.buffer.byteLength > MAX_EMAIL_BYTES;
-              if (tooLarge) {
+              const sizeMb = (imgPack.buffer.byteLength / (1024 * 1024)).toFixed(2);
+              const subject = customSubject || `${imgPack.count} תמונות מהאתר: ${new URL(imgPack.resolvedUrl).hostname}`;
+
+              const writeImagesArtifact = () => {
                 const outPath = path.resolve(outDir, capArtifactFilename(finalName));
                 if (!outPath.startsWith(outDir + path.sep)) throw new Error('Unsafe artifact path');
                 fs.writeFileSync(outPath, imgPack.buffer);
                 hasArtifact = true;
-              }
-              if (process.env.GITHUB_OUTPUT) {
-                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
-              }
-              const sizeMb = (imgPack.buffer.byteLength / (1024 * 1024)).toFixed(2);
-              const subject = customSubject || `${imgPack.count} תמונות מהאתר: ${new URL(imgPack.resolvedUrl).hostname}`;
+              };
+
               if (tooLarge) {
+                writeImagesArtifact();
                 await transporter.sendMail({
                   from: gmailUser,
                   to,
@@ -2359,13 +2539,33 @@ jobs:
                   ].filter(Boolean).join('\n'),
                 });
               } else {
-                await transporter.sendMail({
-                  from: gmailUser,
-                  to,
-                  subject,
-                  text: `מצורפות ${imgPack.count} תמונות ("${finalName}", ${sizeMb} MB) שנשלפו בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${imgPack.resolvedUrl}`,
-                  attachments: [{ filename: finalName, content: imgPack.buffer, contentType: imgPack.mime }],
-                });
+                try {
+                  await transporter.sendMail({
+                    from: gmailUser,
+                    to,
+                    subject,
+                    text: `מצורפות ${imgPack.count} תמונות ("${finalName}", ${sizeMb} MB) שנשלפו בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${imgPack.resolvedUrl}`,
+                    attachments: [{ filename: finalName, content: imgPack.buffer, contentType: imgPack.mime }],
+                  });
+                } catch (sendErr) {
+                  if (!isGmailSecurityBlockError(sendErr)) throw sendErr;
+                  writeImagesArtifact();
+                  await transporter.sendMail({
+                    from: gmailUser,
+                    to,
+                    subject,
+                    text: [
+                      `נשלפו ${imgPack.count} תמונות ("${finalName}", ${sizeMb} MB) בשרתי GitHub, אך Gmail חסם שליחת הצרופה.`,
+                      '',
+                      `הורד את הקובץ ישירות מ-GitHub Actions Artifacts:`,
+                      runUrl,
+                    ].filter(Boolean).join('\n'),
+                  });
+                }
+              }
+
+              if (process.env.GITHUB_OUTPUT) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
               }
               console.log(`Cloud page images sent ${finalName} (${sizeMb} MB) to ${to}`);
               return;
