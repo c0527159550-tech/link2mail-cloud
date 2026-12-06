@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V8
+# LINK2MAIL_WORKFLOW_V9
 
 on:
   workflow_dispatch:
@@ -39,7 +39,7 @@ jobs:
           mkdir -p /tmp/link2mail-worker
           cd /tmp/link2mail-worker
           npm init -y > /dev/null 2>&1
-          npm install --no-audit --no-fund nodemailer ws > /dev/null 2>&1
+          npm install --no-audit --no-fund nodemailer ws adm-zip > /dev/null 2>&1
 
       - name: Download URL in Cloud and Send via Gmail
         id: worker
@@ -1293,9 +1293,9 @@ jobs:
                 }
                 if (msg.method === 'Network.responseReceived' && msg.params && msg.params.response) {
                   const r = msg.params.response;
-                  if (r.url === validated.toString() && r.status >= 200 && r.status < 300) {
+                  if ((r.url === validated.toString() || r.url === validated.toString() + '/') && r.status >= 200 && r.status < 300) {
                     const mt = (r.mimeType || '').toLowerCase();
-                    if (mt && mt !== 'text/html') {
+                    if (mt) {
                       capturedTargetResponse = {
                         requestId: msg.params.requestId,
                         status: r.status,
@@ -1327,7 +1327,7 @@ jobs:
                     cleared = true;
                     break;
                   }
-                  if (capturedTargetResponse) {
+                  if (capturedTargetResponse && (!isDirectAsset || capturedTargetResponse.mimeType !== 'text/html')) {
                     cleared = true;
                     break;
                   }
@@ -1373,7 +1373,8 @@ jobs:
                   const bodyRes = await sendCdp('Network.getResponseBody', { requestId: capturedTargetResponse.requestId });
                   if (bodyRes && typeof bodyRes.body === 'string') {
                     const buf = Buffer.from(bodyRes.body, bodyRes.base64Encoded ? 'base64' : 'utf8');
-                    if (buf.byteLength > 0) {
+                    const isCfBody = isCloudflareChallengeResponse(capturedTargetResponse.status, capturedTargetResponse.headers, buf);
+                    if (buf.byteLength > 0 && !isCfBody) {
                       return {
                         status: capturedTargetResponse.status,
                         headers: capturedTargetResponse.headers,
@@ -1383,6 +1384,31 @@ jobs:
                         oversize: false,
                         declaredSize: buf.byteLength,
                         mime: capturedTargetResponse.mimeType,
+                      };
+                    }
+                  }
+                } catch {}
+              }
+
+              if (!isDirectAsset) {
+                try {
+                  const domEval = await sendCdp('Runtime.evaluate', {
+                    expression: 'document.documentElement ? document.documentElement.outerHTML : ""',
+                    returnByValue: true,
+                  });
+                  const htmlStr = domEval && domEval.result && typeof domEval.result.value === 'string' ? domEval.result.value : '';
+                  if (htmlStr && htmlStr.length > 200) {
+                    const domBuf = Buffer.from(htmlStr, 'utf8');
+                    if (!isCloudflareChallengeResponse(200, { 'content-type': 'text/html' }, domBuf)) {
+                      return {
+                        status: 200,
+                        headers: { 'content-type': 'text/html; charset=utf-8' },
+                        buffer: domBuf,
+                        tempFilePath: null,
+                        finalUrl: validated,
+                        oversize: false,
+                        declaredSize: domBuf.byteLength,
+                        mime: 'text/html',
                       };
                     }
                   }
@@ -1495,6 +1521,33 @@ jobs:
               }
             }
 
+            // Layer 4: Wayback Machine fallback if still blocked
+            if (res.status < 200 || res.status >= 300 || isCloudflareChallengeResponse(res.status, res.headers, res.buffer)) {
+              try {
+                const wb = await findWaybackSnapshotCloud(normalizedUrl);
+                if (wb && wb.rawUrl) {
+                  const wbRes = await httpRequestWithLargeHeaders(wb.rawUrl, {
+                    method: 'GET',
+                    maxBytes: MAX_ARTIFACT_BYTES,
+                    timeoutMs: 35000,
+                    maxRedirects: 5,
+                    allowDiskStream: true,
+                    headers: {
+                      'User-Agent': CHROME_USER_AGENT,
+                      Accept: buildAcceptHeaderForUrl(parsedInitial),
+                    },
+                  });
+                  if (wbRes.status >= 200 && wbRes.status < 300 && !isCloudflareChallengeResponse(wbRes.status, wbRes.headers, wbRes.buffer)) {
+                    res = {
+                      ...wbRes,
+                      finalUrl: parsedInitial,
+                    };
+                    cloudflareBlockedAfterBrowser = false;
+                  }
+                }
+              } catch {}
+            }
+
             if (res.status < 200 || res.status >= 300) {
               if (res.tempFilePath && fs.existsSync(res.tempFilePath)) {
                 try { fs.unlinkSync(res.tempFilePath); } catch {}
@@ -1602,6 +1655,317 @@ jobs:
               mime,
               sizeBytes: actualSize,
               resolvedUrl: res.finalUrl.toString(),
+            };
+          }
+
+          function unwrapWaybackUrlCloud(rawUrl) {
+            try {
+              const u = new URL(rawUrl);
+              if (u.hostname.toLowerCase() === 'web.archive.org') {
+                const m = u.pathname.match(/^\/web\/\d+(?:[a-z_]+)?\/(https?:\/\/.+)$/i);
+                if (m && m[1]) return decodeHtmlUrl(m[1]) + u.search;
+              }
+            } catch {}
+            return rawUrl;
+          }
+
+          async function findWaybackSnapshotCloud(rawUrl) {
+            try {
+              const target = unwrapWaybackUrlCloud(rawUrl);
+              const apiUrl = `https://archive.org/wayback/available?url=${encodeURIComponent(target)}`;
+              const r = await httpRequestWithLargeHeaders(apiUrl, {
+                method: 'GET',
+                maxBytes: 262144,
+                timeoutMs: 8000,
+                headers: { 'User-Agent': 'Link2Mail-Archive/1.0', Accept: 'application/json' },
+              });
+              if (r.status < 200 || r.status >= 300) return null;
+              const j = JSON.parse(r.buffer.toString('utf8'));
+              const closest = j && j.archived_snapshots && j.archived_snapshots.closest;
+              if (!closest || !closest.available || !closest.url) return null;
+              const ts = String(closest.timestamp || '').replace(/[^0-9]/g, '');
+              const origHttps = String(closest.url).replace(/^http:\/\//i, 'https://');
+              const m = origHttps.match(/^(https?:\/\/web\.archive\.org\/web\/\d+)(\/https?:\/\/.+)$/i);
+              const rawWaybackUrl = m ? `${m[1]}id_${m[2]}` : origHttps;
+              return { url: origHttps, rawUrl: rawWaybackUrl, timestamp: ts };
+            } catch {
+              return null;
+            }
+          }
+
+          function extractAllImagesFromHtmlCloud(baseUrlObj, html) {
+            const seen = new Set();
+            const out = [];
+            const addCand = (raw) => {
+              const resolved = resolveHttpUrl(baseUrlObj.toString(), raw);
+              if (!resolved) return;
+              const canonical = unwrapWaybackUrlCloud(resolved);
+              if (!seen.has(canonical) && !isJunkImg(canonical, '')) {
+                seen.add(canonical);
+                out.push(canonical);
+              }
+            };
+            const metaTags = html.match(/<meta\b[^>]*>/gi) || [];
+            for (const tag of metaTags) {
+              const prop = (getHtmlAttr(tag, 'property') || getHtmlAttr(tag, 'name') || '').toLowerCase();
+              if (prop === 'og:image' || prop === 'og:image:secure_url' || prop === 'twitter:image') {
+                addCand(getHtmlAttr(tag, 'content'));
+              }
+            }
+            const imgTags = html.match(/<img\b[^>]*>/gi) || [];
+            for (const tag of imgTags) {
+              if (isJunkImg(getHtmlAttr(tag, 'src') || '', tag)) continue;
+              const best =
+                pickBestSrcset(baseUrlObj.toString(), getHtmlAttr(tag, 'data-srcset')) ||
+                pickBestSrcset(baseUrlObj.toString(), getHtmlAttr(tag, 'srcset')) ||
+                getHtmlAttr(tag, 'data-original') ||
+                getHtmlAttr(tag, 'data-lazy-src') ||
+                getHtmlAttr(tag, 'data-src') ||
+                getHtmlAttr(tag, 'src');
+              addCand(best);
+            }
+            const srcTags = html.match(/<source\b[^>]*>/gi) || [];
+            for (const tag of srcTags) {
+              addCand(pickBestSrcset(baseUrlObj.toString(), getHtmlAttr(tag, 'data-srcset') || getHtmlAttr(tag, 'srcset')) || getHtmlAttr(tag, 'src'));
+            }
+            return out.slice(0, 32);
+          }
+
+          async function buildOfflineWebsiteZipCloud(startUrlStr) {
+            const AdmZip = require('adm-zip');
+            const rootParsed = new URL(unwrapWaybackUrlCloud(startUrlStr));
+            const rootRes = await downloadFile(startUrlStr, false);
+            if (!rootRes.buffer || rootRes.buffer.byteLength === 0) {
+              throw new Error('לא הצלחנו להוריד את תוכן האתר בענן.');
+            }
+            const zip = new AdmZip();
+            const assetMap = new Map();
+            const usedPaths = new Set(['index.html']);
+            let totalPacked = 0;
+            let assetCount = 0;
+            let pagesCount = 1;
+            const MAX_PACKED = 48 * 1024 * 1024;
+
+            const makeSafeAssetPath = (urlStr, mime, extHint) => {
+              let cleanName = 'asset';
+              try {
+                const u = new URL(unwrapWaybackUrlCloud(urlStr));
+                const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || 'asset');
+                cleanName = sanitizeFilename(seg).replace(/[^a-zA-Z0-9._-]/g, '_') || 'asset';
+              } catch {}
+              const curExt = path.posix.extname(cleanName).toLowerCase();
+              const inferredExt = MIME_TO_EXT[mime] || extHint || '';
+              if (!curExt && inferredExt) cleanName += inferredExt;
+              let rel = `assets/${cleanName}`;
+              let n = 2;
+              while (usedPaths.has(rel.toLowerCase())) {
+                const ext = path.posix.extname(cleanName);
+                const base = cleanName.slice(0, cleanName.length - ext.length);
+                rel = `assets/${base}_${n++}${ext}`;
+              }
+              usedPaths.add(rel.toLowerCase());
+              return rel;
+            };
+
+            const fetchAsset = async (rawUrl, fallbackPrefix = '') => {
+              const abs = resolveHttpUrl(rootParsed.toString(), rawUrl);
+              if (!abs) return null;
+              const canonical = unwrapWaybackUrlCloud(abs);
+              if (assetMap.has(canonical)) return assetMap.get(canonical);
+              if (assetCount >= 60 || totalPacked >= MAX_PACKED) return null;
+              try {
+                await validatePublicUrl(canonical);
+                const f = await downloadFile(canonical, false, rootParsed.toString());
+                if (!f.buffer || f.buffer.byteLength === 0 || f.buffer.byteLength > 8 * 1024 * 1024 || f.mime === 'text/html') {
+                  return null;
+                }
+                if (totalPacked + f.buffer.byteLength > MAX_PACKED) return null;
+                const relPath = makeSafeAssetPath(canonical, f.mime, '');
+                let buf = f.buffer;
+                if (f.mime === 'text/css' || relPath.endsWith('.css')) {
+                  let cssText = buf.toString('utf8');
+                  const urlRefs = Array.from(cssText.matchAll(/url\(\s*['"]?([^'")]+)['"]?\s*\)/gi)).map((m) => m[1]).filter(Boolean);
+                  for (const ref of urlRefs.slice(0, 20)) {
+                    if (/^(?:data:|about:|#)/i.test(ref.trim())) continue;
+                    const resolvedFontOrImg = resolveHttpUrl(canonical, ref);
+                    if (resolvedFontOrImg) {
+                      const subRel = await fetchAsset(resolvedFontOrImg, '../');
+                      if (subRel) {
+                        const relFromCss = path.posix.basename(subRel);
+                        cssText = cssText.split(ref).join(relFromCss);
+                      }
+                    }
+                  }
+                  buf = Buffer.from(cssText, 'utf8');
+                }
+                zip.addFile(relPath, buf);
+                totalPacked += buf.byteLength;
+                assetCount++;
+                assetMap.set(canonical, relPath);
+                return relPath;
+              } catch {
+                return null;
+              }
+            };
+
+            const processHtmlPage = async (pageUrlStr, rawHtml, depthPrefix = '') => {
+              let html = rawHtml;
+              const pageBase = unwrapWaybackUrlCloud(pageUrlStr);
+              const assetCandidates = new Set();
+
+              for (const m of html.matchAll(/<(?:link|script|img|source)\b[^>]*>/gi)) {
+                const tag = m[0];
+                const relAttr = (getHtmlAttr(tag, 'rel') || '').toLowerCase();
+                if (/^<link\b/i.test(tag) && relAttr && !/stylesheet|icon|shortcut|preload|apple-touch-icon/i.test(relAttr)) {
+                  continue;
+                }
+                for (const attr of ['href', 'src', 'data-src', 'data-lazy-src', 'data-original']) {
+                  const val = getHtmlAttr(tag, attr);
+                  if (val) {
+                    const abs = resolveHttpUrl(pageBase, val);
+                    if (abs) assetCandidates.add({ orig: val, abs });
+                  }
+                }
+                for (const attr of ['srcset', 'data-srcset']) {
+                  const ss = getHtmlAttr(tag, attr);
+                  const best = pickBestSrcset(pageBase, ss);
+                  if (best) assetCandidates.add({ orig: ss, abs: best, isSrcset: true });
+                }
+              }
+
+              const list = Array.from(assetCandidates).slice(0, 48);
+              const replacements = new Map();
+              let cursor = 0;
+              const workers = Array.from({ length: 4 }, async () => {
+                while (cursor < list.length) {
+                  const item = list[cursor++];
+                  const rel = await fetchAsset(item.abs);
+                  if (rel) replacements.set(item.orig, `${depthPrefix}${rel}`);
+                }
+              });
+              await Promise.all(workers);
+
+              html = html.replace(/<base\b[^>]*>/gi, '');
+              for (const [orig, localRel] of replacements.entries()) {
+                html = html.split(orig).join(localRel);
+              }
+              return html;
+            };
+
+            const rootHtmlRaw = rootRes.buffer.toString('utf8');
+            const subpageLinks = [];
+            const seenSubpages = new Set([rootParsed.pathname.replace(/\/+$/, '') || '/']);
+            for (const m of rootHtmlRaw.matchAll(/<a\b[^>]*>/gi)) {
+              const href = getHtmlAttr(m[0], 'href');
+              const abs = resolveHttpUrl(rootParsed.toString(), href);
+              if (!abs) continue;
+              try {
+                const u = new URL(unwrapWaybackUrlCloud(abs));
+                if (u.hostname.toLowerCase() !== rootParsed.hostname.toLowerCase()) continue;
+                if (/\.(?:jpe?g|png|gif|webp|pdf|zip|mp3|mp4|css|js)$/i.test(u.pathname)) continue;
+                const normP = u.pathname.replace(/\/+$/, '') || '/';
+                if (seenSubpages.has(normP)) continue;
+                seenSubpages.add(normP);
+                subpageLinks.push({ orig: href, url: u.toString() });
+                if (subpageLinks.length >= 4) break;
+              } catch {}
+            }
+
+            let rootHtmlProcessed = await processHtmlPage(rootParsed.toString(), rootHtmlRaw, '');
+            for (let i = 0; i < subpageLinks.length; i++) {
+              const sub = subpageLinks[i];
+              try {
+                const subRes = await downloadFile(sub.url, false, rootParsed.toString());
+                if (subRes.mime === 'text/html' && subRes.buffer.byteLength > 200) {
+                  const subFile = `pages/page_${i + 1}.html`;
+                  const subProcessed = await processHtmlPage(sub.url, subRes.buffer.toString('utf8'), '../');
+                  zip.addFile(subFile, Buffer.from(subProcessed, 'utf8'));
+                  pagesCount++;
+                  rootHtmlProcessed = rootHtmlProcessed.split(`"${sub.orig}"`).join(`"${subFile}"`).split(`'${sub.orig}'`).join(`'${subFile}'`);
+                }
+              } catch {}
+            }
+
+            zip.addFile('index.html', Buffer.from(rootHtmlProcessed, 'utf8'));
+            const zipBuf = zip.toBuffer();
+            const safeHost = rootParsed.hostname.replace(/[^a-zA-Z0-9._-]/g, '_');
+            return {
+              zipBuffer: zipBuf,
+              filename: `offline_website_${safeHost}.zip`,
+              pagesCount,
+              assetCount,
+              resolvedUrl: rootParsed.toString(),
+            };
+          }
+
+          async function extractAndPackPageImagesCloud(startUrlStr) {
+            const AdmZip = require('adm-zip');
+            const rootParsed = new URL(unwrapWaybackUrlCloud(startUrlStr));
+            const rootRes = await downloadFile(startUrlStr, false);
+            if (rootRes.mime && rootRes.mime.startsWith('image/') && rootRes.mime !== 'image/svg+xml') {
+              return {
+                singleFile: true,
+                buffer: rootRes.buffer,
+                filename: rootRes.filename,
+                mime: rootRes.mime,
+                count: 1,
+                resolvedUrl: rootParsed.toString(),
+              };
+            }
+            const html = rootRes.buffer.toString('utf8');
+            const candidates = extractAllImagesFromHtmlCloud(rootParsed, html);
+            if (candidates.length === 0) {
+              throw new Error('לא נמצאו תמונות בדף האינטרנט הזה.');
+            }
+            const collected = [];
+            const usedNames = new Set();
+            let cursor = 0;
+            const worker = async () => {
+              while (cursor < candidates.length && collected.length < 24) {
+                const imgUrl = candidates[cursor++];
+                try {
+                  await validatePublicUrl(imgUrl);
+                  const f = await downloadFile(imgUrl, false, rootParsed.toString());
+                  if (f.mime && f.mime.startsWith('image/') && f.mime !== 'image/svg+xml' && f.buffer.byteLength >= 1200) {
+                    let name = sanitizeFilename(f.filename);
+                    let n = 2;
+                    while (usedNames.has(name.toLowerCase())) {
+                      const ext = path.extname(f.filename);
+                      const base = f.filename.slice(0, f.filename.length - ext.length);
+                      name = sanitizeFilename(`${base}_${n++}${ext}`);
+                    }
+                    usedNames.add(name.toLowerCase());
+                    collected.push({ filename: name, mime: f.mime, buffer: f.buffer });
+                  }
+                } catch {}
+              }
+            };
+            await Promise.all([worker(), worker(), worker(), worker()]);
+            if (collected.length === 0) {
+              throw new Error('לא הצלחנו לשלוף את התמונות מהדף המבוקש.');
+            }
+            if (collected.length === 1) {
+              return {
+                singleFile: true,
+                buffer: collected[0].buffer,
+                filename: collected[0].filename,
+                mime: collected[0].mime,
+                count: 1,
+                resolvedUrl: rootParsed.toString(),
+              };
+            }
+            const zip = new AdmZip();
+            for (const item of collected) {
+              zip.addFile(item.filename, item.buffer);
+            }
+            const safeHost = rootParsed.hostname.replace(/[^a-zA-Z0-9._-]/g, '_');
+            return {
+              singleFile: false,
+              buffer: zip.toBuffer(),
+              filename: `images_${safeHost}.zip`,
+              mime: 'application/zip',
+              count: collected.length,
+              resolvedUrl: rootParsed.toString(),
             };
           }
 
@@ -1918,6 +2282,92 @@ jobs:
                 });
               }
               console.log(`Cloud search sent ${finalName} (${sizeMb} MB) to ${to}`);
+              return;
+            }
+
+            // Mode C: Full Offline Website ZIP via Cloud
+            if (targetUrl.startsWith('site-zip:')) {
+              const siteUrlRaw = targetUrl.slice('site-zip:'.length).trim();
+              await validatePublicUrl(siteUrlRaw);
+              const packed = await buildOfflineWebsiteZipCloud(siteUrlRaw);
+              const finalName = customFilename ? sanitizeFilename(customFilename) : packed.filename;
+              const zipTooLarge = packed.zipBuffer.byteLength > MAX_EMAIL_BYTES;
+              if (zipTooLarge) {
+                const outPath = path.resolve(outDir, capArtifactFilename(finalName));
+                if (!outPath.startsWith(outDir + path.sep)) throw new Error('Unsafe artifact path');
+                fs.writeFileSync(outPath, packed.zipBuffer);
+                hasArtifact = true;
+              }
+              if (process.env.GITHUB_OUTPUT) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
+              }
+              const sizeMb = (packed.zipBuffer.byteLength / (1024 * 1024)).toFixed(2);
+              const subject = customSubject || `ארכיון אתר אופליין (ZIP): ${new URL(packed.resolvedUrl).hostname}`;
+              if (zipTooLarge) {
+                await transporter.sendMail({
+                  from: gmailUser,
+                  to,
+                  subject,
+                  text: [
+                    `ארכיון האתר השלם ("${finalName}", ${sizeMb} MB, ${packed.pagesCount} דפים, ${packed.assetCount} משאבים) נארז בשרתי GitHub מחוץ לסינון המקומי, אך חורג מ-25 MB למייל.`,
+                    '',
+                    `הורד את קובץ ה-ZIP ישירות מ-GitHub Actions Artifacts בקישור:`,
+                    runUrl,
+                  ].filter(Boolean).join('\n'),
+                });
+              } else {
+                await transporter.sendMail({
+                  from: gmailUser,
+                  to,
+                  subject,
+                  text: `מצורף ארכיון האתר השלם "${finalName}" (${sizeMb} MB · ${packed.pagesCount} דפים · ${packed.assetCount} משאבים) שהורד בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${packed.resolvedUrl}\n\nחלץ את קובץ ה-ZIP במחשב ופתח את index.html לצפייה אופליין.`,
+                  attachments: [{ filename: finalName, content: packed.zipBuffer, contentType: 'application/zip' }],
+                });
+              }
+              console.log(`Cloud website ZIP sent ${finalName} (${sizeMb} MB) to ${to}`);
+              return;
+            }
+
+            // Mode D: Extract All Webpage Images & Send (single or ZIP) via Cloud
+            if (targetUrl.startsWith('site-images:')) {
+              const siteUrlRaw = targetUrl.slice('site-images:'.length).trim();
+              await validatePublicUrl(siteUrlRaw);
+              const imgPack = await extractAndPackPageImagesCloud(siteUrlRaw);
+              const finalName = customFilename ? sanitizeFilename(customFilename) : imgPack.filename;
+              const tooLarge = imgPack.buffer.byteLength > MAX_EMAIL_BYTES;
+              if (tooLarge) {
+                const outPath = path.resolve(outDir, capArtifactFilename(finalName));
+                if (!outPath.startsWith(outDir + path.sep)) throw new Error('Unsafe artifact path');
+                fs.writeFileSync(outPath, imgPack.buffer);
+                hasArtifact = true;
+              }
+              if (process.env.GITHUB_OUTPUT) {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
+              }
+              const sizeMb = (imgPack.buffer.byteLength / (1024 * 1024)).toFixed(2);
+              const subject = customSubject || `${imgPack.count} תמונות מהאתר: ${new URL(imgPack.resolvedUrl).hostname}`;
+              if (tooLarge) {
+                await transporter.sendMail({
+                  from: gmailUser,
+                  to,
+                  subject,
+                  text: [
+                    `נשלפו ונארזו ${imgPack.count} תמונות ("${finalName}", ${sizeMb} MB) בשרתי GitHub מחוץ לסינון המקומי, אך הקובץ גדול מ-25 MB למייל.`,
+                    '',
+                    `הורד את הקובץ מ-GitHub Actions Artifacts:`,
+                    runUrl,
+                  ].filter(Boolean).join('\n'),
+                });
+              } else {
+                await transporter.sendMail({
+                  from: gmailUser,
+                  to,
+                  subject,
+                  text: `מצורפות ${imgPack.count} תמונות ("${finalName}", ${sizeMb} MB) שנשלפו בשרתי GitHub מחוץ לסינון המקומי מתוך:\n${imgPack.resolvedUrl}`,
+                  attachments: [{ filename: finalName, content: imgPack.buffer, contentType: imgPack.mime }],
+                });
+              }
+              console.log(`Cloud page images sent ${finalName} (${sizeMb} MB) to ${to}`);
               return;
             }
 
