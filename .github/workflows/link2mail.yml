@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V7
+# LINK2MAIL_WORKFLOW_V8
 
 on:
   workflow_dispatch:
@@ -87,8 +87,8 @@ jobs:
             return `${base.slice(0, Math.max(12, 90 - ext.length))}${ext}`;
           }
 
-          const MAX_EMAIL_BYTES = 18 * 1024 * 1024;
-          const MAX_MULTI_EMAIL_BYTES = 17 * 1024 * 1024;
+          const MAX_EMAIL_BYTES = 25 * 1024 * 1024;
+          const MAX_MULTI_EMAIL_BYTES = 24 * 1024 * 1024;
           const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024 * 1024;
           const MAX_HEADER_SIZE_BYTES = 131072;
           const MAX_REDIRECTS = 6;
@@ -1500,8 +1500,11 @@ jobs:
                 try { fs.unlinkSync(res.tempFilePath); } catch {}
               }
               if (cloudflareBlockedAfterBrowser || isCloudflareChallengeResponse(res.status, res.headers, res.buffer)) {
+                const isDirectMedia = /\.(?:jpe?g|png|gif|webp|avif|bmp|mp3|mp4|pdf|zip|docx?|xlsx?|pptx?|m4a|wav|webm)(?:$|\?)/i.test(res.finalUrl.pathname);
                 throw new Error(
-                  `האתר (${res.finalUrl.hostname}) מוגן ע"י מנגנון אבטחה נגד בוטים של Cloudflare שדורש אימות אנושי בדפדפן, ולכן לא ניתן להוריד ממנו אוטומטית מהענן. פתרון: פתח את התמונה בדפדפן אצלך, לחץ מקש ימני -> העתק תמונה, והדבק כאן ישירות בצ'אט (Ctrl+V).`
+                  isDirectMedia
+                    ? `האתר (${res.finalUrl.hostname}) מוגן ע"י מנגנון אבטחה נגד בוטים של Cloudflare שדורש אימות אנושי בדפדפן, ולכן לא ניתן להוריד ממנו אוטומטית מהענן. פתרון: פתח את התמונה/הקובץ בדפדפן אצלך, לחץ מקש ימני -> העתק תמונה (או שמור), והדבק/צרף כאן בצ'אט.`
+                    : `האתר (${res.finalUrl.hostname}) מוגן ע"י מנגנון אבטחה נגד בוטים של Cloudflare שדורש אימות אנושי בדפדפן, ולכן לא ניתן להוריד ממנו אוטומטית מהענן. פתרון: פתח את האתר בדפדפן אצלך, לחץ Ctrl+S ושמור כ-"דף אינטרנט, שלם" (לצפייה אופליין במחשב) או כ-"קובץ יחיד (.mhtml / .html)" וצרף אותו כאן לשליחה למייל.`
                 );
               }
               if (res.status === 403) {
@@ -1890,7 +1893,7 @@ jobs:
                   to,
                   subject,
                   text: [
-                    `נמצא הקובץ "${top.title}" (${sizeMb} MB) עבור החיפוש "${query}", אך הוא גדול ממגבלת הצרופה של Gmail (18 MB).`,
+                    `נמצא הקובץ "${top.title}" (${sizeMb} MB) עבור החיפוש "${query}", אך הוא גדול ממגבלת המערכת לשליחה למייל (25 MB).`,
                     '',
                     `קישור ישיר להורדה:`,
                     downloaded.resolvedUrl,
@@ -2011,7 +2014,7 @@ jobs:
                 to,
                 subject,
                 text: [
-                  `הקובץ "${finalName}" (${sizeMb} MB, ${result.mime}) הורד בשרתי GitHub (מחוץ לסינון המקומי), אך הוא גדול ממגבלת הצרופה של Gmail (18 MB).`,
+                  `הקובץ "${finalName}" (${sizeMb} MB, ${result.mime}) הורד בשרתי GitHub (מחוץ לסינון המקומי), אך הוא גדול ממגבלת השליחה למייל (25 MB).`,
                   '',
                   `קישור ישיר לקובץ:`,
                   result.resolvedUrl,
