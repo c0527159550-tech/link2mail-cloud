@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V14
+# LINK2MAIL_WORKFLOW_V15
 
 on:
   workflow_dispatch:
@@ -2620,9 +2620,24 @@ jobs:
                         cfAccountId = String(accData.result[0].id).trim();
                       }
                     }
+                    if (!cfAccountId) {
+                      const memRes = await fetch('https://api.cloudflare.com/client/v4/memberships?per_page=5', {
+                        headers: { Authorization: `Bearer ${cfApiToken}`, 'Content-Type': 'application/json' },
+                      });
+                      if (memRes.ok) {
+                        const memData = await memRes.json();
+                        if (memData && Array.isArray(memData.result) && memData.result[0] && memData.result[0].account && memData.result[0].account.id) {
+                          cfAccountId = String(memData.result[0].account.id).trim();
+                        }
+                      }
+                    }
                   } catch {}
-                  if (!cfAccountId) useCloudflare = false;
+                  if (!cfAccountId) {
+                    console.warn('Cloudflare Account ID auto-discovery failed; falling back to SegFormer output. Add CLOUDFLARE_ACCOUNT_ID secret or Account Settings:Read permission.');
+                    useCloudflare = false;
+                  }
                 }
+                console.log(`Catalog job engine: SegFormer${useCloudflare ? ' + Cloudflare Workers AI' : ''}`);
 
                 const sharp = require('sharp');
                 const AdmZip = require('adm-zip');
@@ -2853,8 +2868,13 @@ jobs:
                         });
                         if (cfRes.ok) {
                           finalJpg = await sharp(Buffer.from(await cfRes.arrayBuffer())).resize(900, 1200, { fit: 'cover' }).jpeg({ quality: 92, mozjpeg: true }).toBuffer();
+                        } else {
+                          const cfErr = (await cfRes.text().catch(() => '')).slice(0, 180);
+                          console.warn(`Cloudflare Workers AI HTTP ${cfRes.status}: ${cfErr}`);
                         }
-                      } catch {}
+                      } catch (cfEx) {
+                        console.warn('Cloudflare Workers AI call failed:', cfEx && cfEx.message ? cfEx.message : cfEx);
+                      }
                     }
 
                     cleanedItems.push({ filename: `clean_${idx + 1}.jpg`, jpgBuffer: finalJpg });
