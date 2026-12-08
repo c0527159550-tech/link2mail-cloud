@@ -1,11 +1,11 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V12
+# LINK2MAIL_WORKFLOW_V13
 
 on:
   workflow_dispatch:
     inputs:
       url:
-        description: 'File, Music, or Video URL to download outside NetFree'
+        description: 'File, Music, Video, or Catalog URL (or prefix catalog:URL)'
         required: true
         type: string
       to:
@@ -22,6 +22,17 @@ on:
         required: false
         default: ''
         type: string
+      mode:
+        description: 'Action mode (auto, or catalog model removal)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - catalog_segformer
+          - catalog_cloudflare
+          - catalog_segformer_zip
+          - catalog_cloudflare_zip
 
 jobs:
   download-and-email:
@@ -44,7 +55,7 @@ jobs:
           npm install --no-audit --no-fund nodemailer ws adm-zip > /dev/null 2>&1
 
       - name: Install Catalog AI Dependencies
-        if: ${{ startsWith(github.event.inputs.url, 'catalog-job:') }}
+        if: ${{ startsWith(github.event.inputs.url, 'catalog-job:') || startsWith(github.event.inputs.url, 'catalog:') || startsWith(github.event.inputs.url, 'catalog-cf:') || startsWith(github.event.inputs.url, 'catalog-zip:') || startsWith(github.event.inputs.mode, 'catalog_') }}
         run: |
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq poppler-utils > /dev/null 2>&1 || true
           mkdir -p /tmp/link2mail-catalog-worker
@@ -56,6 +67,7 @@ jobs:
         id: worker
         env:
           TARGET_URL: ${{ github.event.inputs.url }}
+          CATALOG_MODE: ${{ github.event.inputs.mode }}
           RECIPIENT_EMAIL: ${{ github.event.inputs.to }}
           CUSTOM_SUBJECT: ${{ github.event.inputs.subject }}
           CUSTOM_FILENAME: ${{ github.event.inputs.filename }}
@@ -2515,7 +2527,14 @@ jobs:
             let hasArtifact = false;
 
             // Mode E: Cloud Catalog AI Filtering & Direct Email (no PC internet required)
-            if (targetUrl.startsWith('catalog-job:')) {
+            const catalogModeEnv = (process.env.CATALOG_MODE || 'auto').trim();
+            if (
+              targetUrl.startsWith('catalog-job:') ||
+              targetUrl.startsWith('catalog:') ||
+              targetUrl.startsWith('catalog-cf:') ||
+              targetUrl.startsWith('catalog-zip:') ||
+              catalogModeEnv.startsWith('catalog_')
+            ) {
               async function runCatalogCloudJob(rawSpec) {
                 let jobSpec = null;
                 const ghToken = (process.env.GITHUB_TOKEN || '').trim();
@@ -2570,7 +2589,17 @@ jobs:
                     }).catch(() => {});
                   }
                 } else {
-                  throw new Error('Unsupported catalog-job format');
+                  const cleanPlainUrl = rawSpec.replace(/^(?:catalog-cf|catalog-zip|catalog):/i, '').trim();
+                  const wantsCf = rawSpec.toLowerCase().startsWith('catalog-cf:') || catalogModeEnv.includes('cloudflare');
+                  const wantsZip = rawSpec.toLowerCase().startsWith('catalog-zip:') || catalogModeEnv.endsWith('_zip');
+                  jobSpec = {
+                    catalogTitle: customSubject || 'קטלוג בגדים נקי',
+                    style: 'ghost_mannequin',
+                    background: 'studio_white',
+                    sendFormat: wantsZip ? 'zip' : 'pdf',
+                    useCloudflare: wantsCf,
+                    sourceUrl: cleanPlainUrl,
+                  };
                 }
 
                 const style = ['ghost_mannequin', 'flat_lay', 'hanger'].includes(jobSpec.style) ? jobSpec.style : 'ghost_mannequin';
