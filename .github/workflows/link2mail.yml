@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V15
+# LINK2MAIL_WORKFLOW_V16
 
 on:
   workflow_dispatch:
@@ -2590,14 +2590,14 @@ jobs:
                   }
                 } else {
                   const cleanPlainUrl = rawSpec.replace(/^(?:catalog-cf|catalog-zip|catalog):/i, '').trim();
-                  const wantsCf = rawSpec.toLowerCase().startsWith('catalog-cf:') || catalogModeEnv.includes('cloudflare');
+                  const forceSegformerOnly = catalogModeEnv === 'catalog_segformer' || catalogModeEnv === 'catalog_segformer_zip';
                   const wantsZip = rawSpec.toLowerCase().startsWith('catalog-zip:') || catalogModeEnv.endsWith('_zip');
                   jobSpec = {
                     catalogTitle: customSubject || 'קטלוג בגדים נקי',
                     style: 'ghost_mannequin',
                     background: 'studio_white',
                     sendFormat: wantsZip ? 'zip' : 'pdf',
-                    useCloudflare: wantsCf,
+                    useCloudflare: !forceSegformerOnly,
                     sourceUrl: cleanPlainUrl,
                   };
                 }
@@ -2608,7 +2608,11 @@ jobs:
                 const catalogTitle = String(jobSpec.catalogTitle || customSubject || 'קטלוג בגדים נקי').trim().slice(0, 100);
                 let cfAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
                 const cfApiToken = (process.env.CLOUDFLARE_API_TOKEN || '').trim();
-                let useCloudflare = Boolean(jobSpec.useCloudflare && cfApiToken);
+                let useCloudflare = Boolean(cfApiToken && jobSpec.useCloudflare !== false);
+                let cfSkipReason = '';
+                if (!cfApiToken && jobSpec.useCloudflare !== false) {
+                  cfSkipReason = 'חסר סוד CLOUDFLARE_API_TOKEN ב-GitHub Secrets.';
+                }
                 if (useCloudflare && !cfAccountId) {
                   try {
                     const accRes = await fetch('https://api.cloudflare.com/client/v4/accounts?per_page=5', {
@@ -2633,11 +2637,12 @@ jobs:
                     }
                   } catch {}
                   if (!cfAccountId) {
-                    console.warn('Cloudflare Account ID auto-discovery failed; falling back to SegFormer output. Add CLOUDFLARE_ACCOUNT_ID secret or Account Settings:Read permission.');
+                    cfSkipReason = 'חסר סוד CLOUDFLARE_ACCOUNT_ID ב-GitHub Secrets (הטוקן של Workers AI אינו כולל הרשאת קריאת Account ID אוטומטית).';
+                    console.warn('Cloudflare Account ID auto-discovery failed; falling back to SegFormer output. Add CLOUDFLARE_ACCOUNT_ID secret.');
                     useCloudflare = false;
                   }
                 }
-                console.log(`Catalog job engine: SegFormer${useCloudflare ? ' + Cloudflare Workers AI' : ''}`);
+                console.log(`Catalog job engine: SegFormer${useCloudflare ? ' + Cloudflare Workers AI (FLUX.2)' : cfSkipReason ? ` (Cloudflare skipped: ${cfSkipReason})` : ''}`);
 
                 const sharp = require('sharp');
                 const AdmZip = require('adm-zip');
@@ -2736,6 +2741,21 @@ jobs:
                 };
 
                 const cleanedItems = [];
+                let cfSuccessCount = 0;
+                let cfLastError = '';
+                const cfStyleDirective =
+                  style === 'flat_lay'
+                    ? 'overhead flat-lay studio catalog photograph, neatly smoothed flat clothing item photographed directly from above'
+                    : style === 'hanger'
+                      ? 'straight-on boutique studio photograph of the garment hanging naturally on a minimalist matte wooden hanger'
+                      : 'crisp 3D invisible ghost-mannequin e-commerce studio photograph showing natural collar lining depth and tailored garment shape';
+                const cfBgDirective =
+                  background === 'warm_minimal'
+                    ? 'seamless warm cream studio backdrop (#F4F1EA) with soft natural shadows'
+                    : background === 'boutique_marble'
+                      ? 'bright refined pale boutique plaster studio backdrop (#F1F3F5) with crisp commercial shadows'
+                      : 'seamless pure studio white backdrop (#FFFFFF) with soft contact studio shadow';
+
                 for (let idx = 0; idx < sourceImages.length; idx++) {
                   const src = sourceImages[idx];
                   try {
@@ -2846,34 +2866,50 @@ jobs:
 
                     if (useCloudflare) {
                       try {
-                        const iw = 512, ih = 680;
-                        const { data: rgba } = await sharp(finalJpg).resize(iw, ih, { fit: 'fill' }).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-                        const mb = Buffer.alloc(iw * ih, 0);
-                        for (let i = 0; i < iw * ih; i++) {
-                          if (Math.abs(rgba[i * 4] - BG_RGB.r) + Math.abs(rgba[i * 4 + 1] - BG_RGB.g) + Math.abs(rgba[i * 4 + 2] - BG_RGB.b) < 28) mb[i] = 255;
-                        }
-                        const maskPng = await sharp(mb, { raw: { width: iw, height: ih, channels: 1 } }).blur(1.4).threshold(90).png().toBuffer();
-                        const initPng = await sharp(finalJpg).resize(iw, ih, { fit: 'fill' }).png().toBuffer();
-                        const cfRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai/run/@cf/runwayml/stable-diffusion-v1-5-inpainting`, {
-                          method: 'POST',
-                          headers: { Authorization: `Bearer ${cfApiToken}`, 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            prompt: 'Commercial retail catalog photo of standalone tailored clothing garment on clean minimalist studio backdrop, natural lighting, no person, no text.',
-                            image: Array.from(initPng),
-                            mask: Array.from(maskPng),
-                            num_steps: 20,
-                            strength: 0.72,
-                            guidance: 7.5,
-                          }),
-                        });
-                        if (cfRes.ok) {
-                          finalJpg = await sharp(Buffer.from(await cfRes.arrayBuffer())).resize(900, 1200, { fit: 'cover' }).jpeg({ quality: 92, mozjpeg: true }).toBuffer();
-                        } else {
-                          const cfErr = (await cfRes.text().catch(() => '')).slice(0, 180);
-                          console.warn(`Cloudflare Workers AI HTTP ${cfRes.status}: ${cfErr}`);
+                        const preparedPng = await sharp(src.buffer).rotate().resize(768, 1024, { fit: 'inside', withoutEnlargement: false }).png().toBuffer();
+                        const cfPrompt = `Using input_image_0 as the exact garment reference: isolate ONLY the standalone clothing item and completely remove the model, person, face, hands, skin, and original scenery. Preserve the exact original fabric shade, pattern, weave, buttons, collar, sleeves, belt, and tailoring cut from input_image_0. Render as a ${cfStyleDirective}, centered on a ${cfBgDirective}. No person, no text, no watermark.`;
+                        const cfModels = ['@cf/black-forest-labs/flux-2-klein-9b', '@cf/black-forest-labs/flux-2-klein-4b'];
+                        for (const cfModel of cfModels) {
+                          const form = new FormData();
+                          form.append('prompt', cfPrompt);
+                          form.append('width', '768');
+                          form.append('height', '1024');
+                          form.append('input_image_0', new Blob([new Uint8Array(preparedPng)], { type: 'image/png' }), 'garment.png');
+                          const cfRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(cfAccountId)}/ai/run/${cfModel}`, {
+                            method: 'POST',
+                            headers: { Authorization: `Bearer ${cfApiToken}` },
+                            body: form,
+                            signal: AbortSignal.timeout(75000),
+                          });
+                          if (cfRes.ok) {
+                            const ctype = (cfRes.headers.get('content-type') || '').toLowerCase();
+                            let outBuf = null;
+                            if (ctype.includes('application/json')) {
+                              const j = await cfRes.json().catch(() => ({}));
+                              const b64 = j && j.result && j.result.image;
+                              if (typeof b64 === 'string' && b64.trim()) {
+                                outBuf = Buffer.from(b64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+                              }
+                            } else {
+                              const raw = Buffer.from(await cfRes.arrayBuffer());
+                              if (raw.byteLength > 1000) outBuf = raw;
+                            }
+                            if (outBuf) {
+                              finalJpg = await sharp(outBuf).resize(900, 1200, { fit: 'cover' }).jpeg({ quality: 93, mozjpeg: true }).toBuffer();
+                              cfSuccessCount++;
+                              break;
+                            }
+                            cfLastError = `${cfModel}: missing image field in JSON response`;
+                          } else {
+                            const cfErr = (await cfRes.text().catch(() => '')).slice(0, 180);
+                            cfLastError = `${cfModel} HTTP ${cfRes.status}: ${cfErr}`;
+                            console.warn(`Cloudflare Workers AI (${cfModel}) HTTP ${cfRes.status}: ${cfErr}`);
+                            if (cfRes.status === 401 || cfRes.status === 403) break;
+                          }
                         }
                       } catch (cfEx) {
-                        console.warn('Cloudflare Workers AI call failed:', cfEx && cfEx.message ? cfEx.message : cfEx);
+                        cfLastError = cfEx && cfEx.message ? String(cfEx.message).slice(0, 160) : String(cfEx);
+                        console.warn('Cloudflare Workers AI call failed:', cfLastError);
                       }
                     }
 
@@ -2944,10 +2980,18 @@ jobs:
                   fs.appendFileSync(process.env.GITHUB_OUTPUT, hasArtifact ? `has_artifact=true\nartifact_dir=${outDir}\n` : `has_artifact=false\n`);
                 }
 
+                const engineNote =
+                  cfSuccessCount > 0
+                    ? `מנוע עיבוד: Cloudflare Workers AI (FLUX.2 Klein) — ${cfSuccessCount} מתוך ${cleanedItems.length} פריטים.`
+                    : cfSkipReason
+                      ? `מנוע עיבוד: SegFormer בלבד (Cloudflare לא הופעל: ${cfSkipReason})`
+                      : cfLastError
+                        ? `מנוע עיבוד: SegFormer בלבד (Cloudflare החזיר שגיאה: ${cfLastError})`
+                        : `מנוע עיבוד: SegFormer`;
                 const mailSubject = customSubject || `${catalogTitle} — ${cleanedItems.length} פריטים נקיים מדוגמנים`;
                 const mailText = hasArtifact
-                  ? `הקטלוג עובד בשרת הענן (GitHub Actions) ללא מעבר דרך אינטרנט המחשב (${cleanedItems.length} פריטים נקיים), אך הקובץ גדול ממגבלת 25 MB למייל.\n\nלהורדה ישירה:\n${runUrl}`
-                  : `מצורף הקטלוג הנקי ("${catalogTitle}") עם ${cleanedItems.length} פריטי לבוש לאחר הסרת דוגמנים.\nכל העיבוד בוצע ישירות בשרת הענן (GitHub Actions + AI חינמי) ונשלח למייל ללא מעבר דרך אינטרנט המחשב.`;
+                  ? `הקטלוג עובד בשרת הענן (GitHub Actions) ללא מעבר דרך אינטרנט המחשב (${cleanedItems.length} פריטים נקיים), אך הקובץ גדול ממגבלת 25 MB למייל.\n${engineNote}\n\nלהורדה ישירה:\n${runUrl}`
+                  : `מצורף הקטלוג הנקי ("${catalogTitle}") עם ${cleanedItems.length} פריטי לבוש לאחר הסרת דוגמנים.\nכל העיבוד בוצע ישירות בשרת הענן (GitHub Actions) ונשלח למייל ללא מעבר דרך אינטרנט המחשב.\n${engineNote}`;
 
                 await transporter.sendMail({
                   from: gmailUser,
@@ -2956,7 +3000,7 @@ jobs:
                   text: mailText,
                   attachments,
                 });
-                console.log(`Catalog job complete: ${cleanedItems.length} cleaned garments emailed to ${to}`);
+                console.log(`Catalog job complete: ${cleanedItems.length} cleaned garments emailed to ${to} (${engineNote})`);
               }
 
               await runCatalogCloudJob(targetUrl);
