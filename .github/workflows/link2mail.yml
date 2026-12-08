@@ -1,5 +1,5 @@
 name: Link2Mail Cloud Downloader
-# LINK2MAIL_WORKFLOW_V13
+# LINK2MAIL_WORKFLOW_V14
 
 on:
   workflow_dispatch:
@@ -60,8 +60,8 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends -qq poppler-utils > /dev/null 2>&1 || true
           mkdir -p /tmp/link2mail-catalog-worker
           cd /tmp/link2mail-catalog-worker
-          npm init -y > /dev/null 2>&1
-          npm install --no-audit --no-fund @huggingface/transformers sharp pdf-lib > /dev/null 2>&1
+          npm init -y --silent
+          npm install --silent --no-audit --no-fund @huggingface/transformers sharp pdf-lib
 
       - name: Download URL in Cloud and Send via Gmail
         id: worker
@@ -2627,7 +2627,7 @@ jobs:
                 const sharp = require('sharp');
                 const AdmZip = require('adm-zip');
                 const { PDFDocument, rgb } = require('pdf-lib');
-                const { pipeline, RawImage, env } = await import('@huggingface/transformers');
+                const { pipeline, RawImage, env } = require('@huggingface/transformers');
                 env.allowLocalModels = true;
                 env.allowRemoteModels = true;
 
